@@ -411,3 +411,12 @@ def test_multi_tier_plans_and_subscription_upgrade(client, isolated_db):
     )
     assert ent_res.status_code == 200
     assert ent_res.json()["tier"] == "enterprise"
+
+
+def test_health_endpoint_reports_readiness(client):
+    """Verify /health returns 200 OK with database connectivity status."""
+    res = client.get("/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "healthy"
+    assert body["database"] == "connected"

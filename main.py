@@ -12,11 +12,18 @@ import stripe
 
 load_dotenv()
 
-app = FastAPI(title="Activity Monetization Engine", version="2.2.0")
+APP_VERSION = "2.3.0"
+app = FastAPI(title="Activity Monetization Engine", version=APP_VERSION)
+
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -24,7 +31,8 @@ app.add_middleware(
 
 stripe.api_key = os.getenv("STRIPE_API_KEY", "")
 WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
-DB_NAME = "analytics.db"
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+DB_NAME = os.getenv("DB_PATH", "analytics.db")
 
 PLAN_CONFIG = {
     "free": {"name": "Free Tier", "price_cents": 0, "limit": 20},
@@ -54,6 +62,10 @@ def resolve_tier_from_amount(amount_cents: Optional[int], explicit_tier: Optiona
 
 
 def init_db():
+    db_dir = os.path.dirname(DB_NAME)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
     with sqlite3.connect(DB_NAME) as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -217,6 +229,22 @@ async def verify_access(
     return {"visitor_id": x_visitor_id, "tier": "free"}
 
 
+@app.get("/health")
+async def health_check():
+    """Readiness probe for container orchestrators and cloud load balancers."""
+    try:
+        with sqlite3.connect(DB_NAME) as conn:
+            conn.execute("SELECT 1").fetchone()
+        return {
+            "status": "healthy",
+            "version": APP_VERSION,
+            "database": "connected",
+            "stripe_configured": bool(stripe.api_key),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Database unavailable: {e}")
+
+
 @app.post("/api/v1/track", status_code=204)
 async def track_activity(event: TrackEvent, request: Request, background_tasks: BackgroundTasks):
     client_ip = request.client.host if request.client else "unknown"
@@ -352,8 +380,8 @@ async def create_checkout(payload: CheckoutRequest):
             subscription_data={
                 "metadata": {"visitor_id": payload.visitor_id, "tier": selected_tier}
             },
-            success_url=f"http://localhost:3000/?upgraded={selected_tier}",
-            cancel_url="http://localhost:3000/?canceled=true",
+            success_url=f"{FRONTEND_URL}/?upgraded={selected_tier}",
+            cancel_url=f"{FRONTEND_URL}/?canceled=true",
         )
         return {"checkout_url": checkout_session.url, "tier": selected_tier}
     except Exception as e:
@@ -379,7 +407,7 @@ async def create_portal_session(payload: CheckoutRequest):
     try:
         portal_session = stripe.billing_portal.Session.create(
             customer=row[0],
-            return_url="http://localhost:3000/",
+            return_url=f"{FRONTEND_URL}/",
         )
         return {"portal_url": portal_session.url}
     except Exception as e:
@@ -436,7 +464,6 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
     event_type = event["type"]
     data_obj = event["data"]["object"]
 
-    # 1. Subscription started via Checkout
     if event_type == "checkout.session.completed":
         session_id = getattr(data_obj, "id", "unknown")
         visitor_id = getattr(data_obj, "client_reference_id", None)
@@ -480,7 +507,6 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
                 conn.commit()
             print(f"[WEBHOOK] Activated {resolved_tier.upper()} ({subscription_id}) & provisioned API key for: {visitor_id}")
 
-    # 2. Subscription upgraded/downgraded via Customer Portal or API
     elif event_type == "customer.subscription.updated":
         subscription_id = getattr(data_obj, "id", None)
         metadata = getattr(data_obj, "metadata", None)
@@ -520,7 +546,6 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
                 conn.commit()
                 print(f"[WEBHOOK] Updated subscription ({subscription_id}) to {resolved_tier.upper()} for: {visitor_id}")
 
-    # 3. Subscription canceled or expired -> Revert to Free (20 events) & wipe API key
     elif event_type == "customer.subscription.deleted":
         subscription_id = getattr(data_obj, "id", None)
         metadata = getattr(data_obj, "metadata", None)
