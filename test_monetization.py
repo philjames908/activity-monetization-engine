@@ -140,7 +140,7 @@ def test_webhook_unlocks_premium_and_enforces_idempotency(client, isolated_db):
         headers={"X-Visitor-ID": visitor_id, "X-API-Key": api_key},
     )
     assert unlocked_res.status_code == 200
-    assert unlocked_res.json()["tier"] == "premium"
+    assert unlocked_res.json()["tier"] == "starter"
 
     # 2. Duplicate webhook retry -> returns already_processed without duplicating payment row
     retry_res = client.post(
@@ -336,4 +336,78 @@ def test_pro_api_key_authentication_and_rotation(client, isolated_db):
         headers={"X-Visitor-ID": visitor_id, "X-API-Key": new_raw_key},
     )
     assert ok_res.status_code == 200
-    assert ok_res.json()["tier"] == "premium"
+    assert ok_res.json()["tier"] == "starter"
+
+
+def test_multi_tier_plans_and_subscription_upgrade(client, isolated_db):
+    """Verify Starter tier enforces 500-event cap and upgrades to Enterprise unlimited via webhook."""
+    visitor_id = "usr_multitier_007"
+    sub_id = "sub_starter_007"
+
+    # 1. Activate Starter ($9.99/mo -> 500 event limit)
+    starter_event = {
+        "id": "evt_starter_007",
+        "object": "event",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "id": "cs_starter_007",
+                "object": "checkout.session",
+                "client_reference_id": visitor_id,
+                "customer": "cus_starter_007",
+                "subscription": sub_id,
+                "amount_total": 999,
+                "currency": "usd",
+                "metadata": {"visitor_id": visitor_id, "tier": "starter"},
+            }
+        },
+    }
+    raw_s, sig_s = sign_stripe_payload(starter_event)
+    assert client.post(
+        "/api/v1/webhook",
+        content=raw_s,
+        headers={"Stripe-Signature": sig_s, "Content-Type": "application/json"},
+    ).status_code == 200
+
+    api_key = client.post("/api/v1/rotate-key", json={"visitor_id": visitor_id}).json()["api_key"]
+
+    # 2. Simulate reaching Starter's 500-event cap -> blocked with 402
+    with sqlite3.connect(isolated_db) as conn:
+        conn.execute("UPDATE visitor_usage SET total_events = 500 WHERE visitor_id = ?", (visitor_id,))
+        conn.commit()
+
+    capped_res = client.get(
+        "/api/v1/export-data",
+        headers={"X-Visitor-ID": visitor_id, "X-API-Key": api_key},
+    )
+    assert capped_res.status_code == 402
+    assert capped_res.json()["detail"]["tier"] == "starter"
+
+    # 3. Upgrade to Enterprise ($29.99/mo -> unlimited -1) via customer.subscription.updated
+    upgrade_event = {
+        "id": "evt_upgrade_ent_007",
+        "object": "event",
+        "type": "customer.subscription.updated",
+        "data": {
+            "object": {
+                "id": sub_id,
+                "object": "subscription",
+                "metadata": {"visitor_id": visitor_id, "tier": "enterprise"},
+                "plan": {"amount": 2999},
+            }
+        },
+    }
+    raw_u, sig_u = sign_stripe_payload(upgrade_event)
+    assert client.post(
+        "/api/v1/webhook",
+        content=raw_u,
+        headers={"Stripe-Signature": sig_u, "Content-Type": "application/json"},
+    ).status_code == 200
+
+    # 4. Now unlocked at 500+ events with tier == 'enterprise'
+    ent_res = client.get(
+        "/api/v1/export-data",
+        headers={"X-Visitor-ID": visitor_id, "X-API-Key": api_key},
+    )
+    assert ent_res.status_code == 200
+    assert ent_res.json()["tier"] == "enterprise"

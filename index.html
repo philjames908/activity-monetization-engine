@@ -5,11 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Activity Monetization Demo</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 680px; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
     .card { border: 1px solid #ddd; border-radius: 8px; padding: 1.5rem; margin-bottom: 1rem; }
-    button { padding: 0.6rem 1.2rem; font-size: 1rem; border-radius: 6px; border: none; cursor: pointer; margin-right: 0.5rem; margin-top: 0.4rem; }
+    .tier-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1rem; }
+    .tier-box { background: white; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1rem; }
+    button { padding: 0.6rem 1.1rem; font-size: 0.95rem; border-radius: 6px; border: none; cursor: pointer; margin-right: 0.5rem; margin-top: 0.4rem; }
     .btn-primary { background: #2563eb; color: white; }
-    .btn-upgrade { background: #16a34a; color: white; }
+    .btn-starter { background: #16a34a; color: white; }
+    .btn-enterprise { background: #7c3aed; color: white; }
     .btn-portal { background: #4b5563; color: white; }
     .btn-key { background: #0f766e; color: white; }
     button:disabled { background: #9ca3af; cursor: not-allowed; }
@@ -21,31 +24,44 @@
     th { background: #f8fafc; font-weight: 600; }
     .badge { padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.8rem; font-weight: 600; }
     .badge-paid { background: #dcfce7; color: #166534; }
+    .badge-updated { background: #ede9fe; color: #5b21b6; }
     .badge-canceled { background: #fee2e2; color: #991b1b; }
   </style>
 </head>
 <body>
-  <h1>Activity Tracker &amp; Subscription Gate</h1>
+  <h1>Activity Tracker &amp; Multi-Tier Subscription Gate</h1>
 
   <div class="card">
     <p><strong>Visitor ID:</strong> <span id="visitor-id">Loading...</span></p>
-    <p><strong>Status:</strong> <span id="quota-status">Checking quota...</span></p>
+    <p><strong>Current Plan &amp; Quota:</strong> <span id="quota-status">Checking quota...</span></p>
     <button id="action-btn" class="btn-primary">Trigger Tracked Action</button>
     <button id="export-btn" class="btn-primary">Export My Data</button>
     <pre id="export-output" style="background:#f8fafc; padding:0.75rem; border-radius:6px; display:none; overflow-x:auto;"></pre>
   </div>
 
   <div id="paywall" class="card">
-    <h3>Free Quota Exhausted</h3>
-    <p>You have reached the 20-event free limit. Subscribe for $9.99/month for unlimited tracking, API key authentication, and data exports.</p>
-    <button id="upgrade-btn" class="btn-upgrade">Subscribe ($9.99/mo)</button>
+    <h3 style="margin-top:0;">Quota Exhausted — Choose a Plan</h3>
+    <p>Upgrade to unlock API key authentication, data exports, and higher monthly event allowances:</p>
+    <div class="tier-grid">
+      <div class="tier-box">
+        <h4 style="margin:0 0 0.4rem 0;">Starter — $9.99/mo</h4>
+        <p style="font-size:0.9rem; color:#4b5563;">500 tracked events/month + SHA-256 API key access.</p>
+        <button id="upgrade-starter-btn" class="btn-starter">Choose Starter ($9.99)</button>
+      </div>
+      <div class="tier-box">
+        <h4 style="margin:0 0 0.4rem 0;">Enterprise — $29.99/mo</h4>
+        <p style="font-size:0.9rem; color:#4b5563;">Unlimited tracked events + priority API key access.</p>
+        <button id="upgrade-enterprise-btn" class="btn-enterprise">Choose Enterprise ($29.99)</button>
+      </div>
+    </div>
   </div>
 
   <div id="pro-panel" class="card">
-    <h3>Pro Subscription Active</h3>
+    <h3 id="plan-heading" style="margin-top:0;">Subscription Active</h3>
     <p><strong>Active API Key:</strong> <code id="api-key-display">None generated yet</code></p>
     <div id="new-key-banner" class="key-box" style="display:none;"></div>
     <button id="rotate-key-btn" class="btn-key">Generate / Rotate API Key</button>
+    <button id="upgrade-to-ent-btn" class="btn-enterprise" style="display:none;">Upgrade to Enterprise ($29.99/mo)</button>
     <button id="portal-btn" class="btn-portal">Manage or Cancel Subscription</button>
   </div>
 
@@ -70,6 +86,17 @@
     const API_BASE = "http://localhost:8000/api/v1";
     const API_KEY_STORAGE = "activity_pro_api_key";
 
+    async function startCheckout(tier) {
+      const visitorId = window.ActivityTracker.getVisitorId();
+      const res = await fetch(`${API_BASE}/create-checkout-session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ visitor_id: visitorId, tier })
+      });
+      const data = await res.json();
+      if (data.checkout_url) window.location.href = data.checkout_url;
+    }
+
     async function loadBillingHistory(visitorId) {
       const res = await fetch(`${API_BASE}/billing-history`, {
         headers: { "X-Visitor-ID": visitorId }
@@ -92,9 +119,15 @@
       tbody.innerHTML = "";
 
       for (const item of data.history) {
-        const isCanceled = item.event_type === "customer.subscription.deleted";
-        const label = isCanceled ? "Subscription Canceled" : "Pro Subscription Paid";
-        const badgeClass = isCanceled ? "badge badge-canceled" : "badge badge-paid";
+        let label = "Subscription Paid";
+        let badgeClass = "badge badge-paid";
+        if (item.event_type === "customer.subscription.deleted") {
+          label = "Subscription Canceled";
+          badgeClass = "badge badge-canceled";
+        } else if (item.event_type === "customer.subscription.updated") {
+          label = "Plan Tier Updated";
+          badgeClass = "badge badge-updated";
+        }
         const amountFormatted = `$${(item.amount_cents / 100).toFixed(2)} ${item.currency}`;
         const shortRef = item.reference_id.slice(0, 18) + "...";
 
@@ -121,21 +154,30 @@
       const proPanel = document.getElementById("pro-panel");
       const statusText = document.getElementById("quota-status");
       const keyDisplay = document.getElementById("api-key-display");
+      const planHeading = document.getElementById("plan-heading");
+      const entUpgradeBtn = document.getElementById("upgrade-to-ent-btn");
+
+      const tierName = (data.plan_tier || "free").toUpperCase();
 
       if (data.is_premium) {
-        statusText.textContent = `Pro Plan Active (${data.total_events} events logged)`;
-        actionBtn.disabled = false;
-        paywall.style.display = "none";
+        const quotaDesc = data.event_limit === -1
+          ? `Unlimited (${data.total_events} logged)`
+          : `${data.remaining} of ${data.event_limit} remaining`;
+        statusText.textContent = `${tierName} Plan (${quotaDesc})`;
+        planHeading.textContent = `${tierName} Subscription Active`;
+        actionBtn.disabled = !data.allowed;
+        paywall.style.display = data.allowed ? "none" : "block";
         proPanel.style.display = "block";
+        entUpgradeBtn.style.display = data.plan_tier === "starter" ? "inline-block" : "none";
         keyDisplay.textContent = data.api_key_prefix || "Click Rotate Key to reveal a new key";
       } else if (data.allowed) {
-        statusText.textContent = `Free Tier (${data.remaining} events remaining)`;
+        statusText.textContent = `FREE Tier (${data.remaining} of ${data.event_limit} events remaining)`;
         actionBtn.disabled = false;
         paywall.style.display = "none";
         proPanel.style.display = "none";
         localStorage.removeItem(API_KEY_STORAGE);
       } else {
-        statusText.textContent = "Free Tier (0 events remaining - Locked)";
+        statusText.textContent = "FREE Tier (0 events remaining - Locked)";
         actionBtn.disabled = true;
         paywall.style.display = "block";
         proPanel.style.display = "none";
@@ -183,16 +225,9 @@
       }
     });
 
-    document.getElementById("upgrade-btn").addEventListener("click", async () => {
-      const visitorId = window.ActivityTracker.getVisitorId();
-      const res = await fetch(`${API_BASE}/create-checkout-session`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ visitor_id: visitorId })
-      });
-      const data = await res.json();
-      if (data.checkout_url) window.location.href = data.checkout_url;
-    });
+    document.getElementById("upgrade-starter-btn").addEventListener("click", () => startCheckout("starter"));
+    document.getElementById("upgrade-enterprise-btn").addEventListener("click", () => startCheckout("enterprise"));
+    document.getElementById("upgrade-to-ent-btn").addEventListener("click", () => startCheckout("enterprise"));
 
     document.getElementById("portal-btn").addEventListener("click", async () => {
       const visitorId = window.ActivityTracker.getVisitorId();

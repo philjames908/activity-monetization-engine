@@ -12,7 +12,7 @@ import stripe
 
 load_dotenv()
 
-app = FastAPI(title="Activity Monetization Engine", version="2.1.0")
+app = FastAPI(title="Activity Monetization Engine", version="2.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,7 +25,12 @@ app.add_middleware(
 stripe.api_key = os.getenv("STRIPE_API_KEY", "")
 WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 DB_NAME = "analytics.db"
-FREE_LIMIT = 20
+
+PLAN_CONFIG = {
+    "free": {"name": "Free Tier", "price_cents": 0, "limit": 20},
+    "starter": {"name": "Starter Activity Pass (Monthly)", "price_cents": 999, "limit": 500},
+    "enterprise": {"name": "Enterprise Activity Pass (Monthly)", "price_cents": 2999, "limit": -1},
+}
 
 
 def generate_api_key() -> tuple[str, str, str]:
@@ -38,6 +43,14 @@ def generate_api_key() -> tuple[str, str, str]:
 
 def hash_api_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def resolve_tier_from_amount(amount_cents: Optional[int], explicit_tier: Optional[str] = None) -> str:
+    if explicit_tier and explicit_tier.lower() in PLAN_CONFIG:
+        return explicit_tier.lower()
+    if amount_cents is not None and amount_cents >= 2999:
+        return "enterprise"
+    return "starter"
 
 
 def init_db():
@@ -60,6 +73,8 @@ def init_db():
                 visitor_id TEXT PRIMARY KEY,
                 total_events INTEGER DEFAULT 0,
                 is_premium INTEGER DEFAULT 0,
+                plan_tier TEXT DEFAULT 'free',
+                event_limit INTEGER DEFAULT 20,
                 stripe_customer_id TEXT,
                 stripe_subscription_id TEXT,
                 api_key_hash TEXT,
@@ -81,6 +96,10 @@ def init_db():
 
         # Non-destructive schema migration for existing local databases
         usage_cols = [r[1] for r in cursor.execute("PRAGMA table_info(visitor_usage)").fetchall()]
+        if "plan_tier" not in usage_cols:
+            cursor.execute("ALTER TABLE visitor_usage ADD COLUMN plan_tier TEXT DEFAULT 'free'")
+        if "event_limit" not in usage_cols:
+            cursor.execute("ALTER TABLE visitor_usage ADD COLUMN event_limit INTEGER DEFAULT 20")
         if "stripe_customer_id" not in usage_cols:
             cursor.execute("ALTER TABLE visitor_usage ADD COLUMN stripe_customer_id TEXT")
         if "stripe_subscription_id" not in usage_cols:
@@ -111,6 +130,7 @@ class TrackEvent(BaseModel):
 
 class CheckoutRequest(BaseModel):
     visitor_id: str
+    tier: str = "starter"
     price_id: Optional[str] = None
 
 
@@ -129,8 +149,8 @@ def log_event_worker(event: TrackEvent, client_ip: str):
             client_ip
         ))
         cursor.execute("""
-            INSERT INTO visitor_usage (visitor_id, total_events, is_premium)
-            VALUES (?, 1, 0)
+            INSERT INTO visitor_usage (visitor_id, total_events, is_premium, plan_tier, event_limit)
+            VALUES (?, 1, 0, 'free', 20)
             ON CONFLICT(visitor_id) DO UPDATE SET total_events = total_events + 1
         """, (event.visitor_id,))
         conn.commit()
@@ -138,12 +158,12 @@ def log_event_worker(event: TrackEvent, client_ip: str):
 
 async def verify_access(
     x_visitor_id: str = Header(..., description="Visitor ID header"),
-    x_api_key: Optional[str] = Header(None, description="Pro Subscriber API Key"),
+    x_api_key: Optional[str] = Header(None, description="Paid Subscriber API Key"),
 ):
     with sqlite3.connect(DB_NAME) as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT total_events, is_premium, api_key_hash FROM visitor_usage WHERE visitor_id = ?",
+            "SELECT total_events, is_premium, plan_tier, event_limit, api_key_hash FROM visitor_usage WHERE visitor_id = ?",
             (x_visitor_id,)
         )
         row = cursor.fetchone()
@@ -151,14 +171,16 @@ async def verify_access(
     if not row:
         return {"visitor_id": x_visitor_id, "tier": "free"}
 
-    total_events, is_premium, stored_hash = row
+    total_events, is_premium, plan_tier, event_limit, stored_hash = row
+    effective_tier = plan_tier or ("starter" if is_premium else "free")
+    effective_limit = event_limit if event_limit is not None else PLAN_CONFIG.get(effective_tier, PLAN_CONFIG["free"])["limit"]
 
-    if is_premium:
+    if is_premium or effective_tier in ("starter", "enterprise"):
         if stored_hash:
             if not x_api_key:
                 raise HTTPException(
                     status_code=401,
-                    detail={"error": "missing_api_key", "message": "Pro tier requires an X-API-Key header."}
+                    detail={"error": "missing_api_key", "message": "Paid tier requires an X-API-Key header."}
                 )
             provided_hash = hash_api_key(x_api_key)
             if not hmac.compare_digest(provided_hash, stored_hash):
@@ -166,15 +188,29 @@ async def verify_access(
                     status_code=401,
                     detail={"error": "invalid_api_key", "message": "Provided X-API-Key is invalid or revoked."}
                 )
-        return {"visitor_id": x_visitor_id, "tier": "premium"}
 
-    if total_events >= FREE_LIMIT:
+        if effective_limit != -1 and total_events >= effective_limit:
+            raise HTTPException(
+                status_code=402,
+                detail={
+                    "error": "tier_quota_exceeded",
+                    "message": f"{effective_tier.title()} tier limit ({effective_limit} events) exhausted. Upgrade to Enterprise for unlimited access.",
+                    "tier": effective_tier,
+                    "total_events": total_events,
+                    "event_limit": effective_limit,
+                }
+            )
+        return {"visitor_id": x_visitor_id, "tier": effective_tier}
+
+    if total_events >= effective_limit:
         raise HTTPException(
             status_code=402,
             detail={
                 "error": "quota_exceeded",
-                "message": "Free quota exhausted. Subscribe to Pro to continue.",
-                "total_events": total_events
+                "message": "Free quota exhausted. Subscribe to Starter or Enterprise to continue.",
+                "tier": "free",
+                "total_events": total_events,
+                "event_limit": effective_limit,
             }
         )
 
@@ -193,7 +229,7 @@ async def check_quota(visitor_id: str):
     with sqlite3.connect(DB_NAME) as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT total_events, is_premium, stripe_subscription_id, api_key_prefix FROM visitor_usage WHERE visitor_id = ?",
+            "SELECT total_events, is_premium, plan_tier, event_limit, stripe_subscription_id, api_key_prefix FROM visitor_usage WHERE visitor_id = ?",
             (visitor_id,)
         )
         row = cursor.fetchone()
@@ -201,37 +237,47 @@ async def check_quota(visitor_id: str):
     if not row:
         return {
             "allowed": True,
-            "remaining": FREE_LIMIT,
+            "total_events": 0,
+            "remaining": 20,
+            "event_limit": 20,
+            "plan_tier": "free",
             "is_premium": False,
             "subscription_id": None,
             "api_key_prefix": None,
         }
 
-    total_events, is_premium, sub_id, key_prefix = row
-    if is_premium:
+    total_events, is_premium, plan_tier, event_limit, sub_id, key_prefix = row
+    effective_tier = plan_tier or ("starter" if is_premium else "free")
+    effective_limit = event_limit if event_limit is not None else PLAN_CONFIG.get(effective_tier, PLAN_CONFIG["free"])["limit"]
+
+    if effective_limit == -1:
         return {
             "allowed": True,
             "total_events": total_events,
             "remaining": -1,
-            "is_premium": True,
+            "event_limit": -1,
+            "plan_tier": effective_tier,
+            "is_premium": bool(is_premium),
             "subscription_id": sub_id,
             "api_key_prefix": key_prefix,
         }
 
-    remaining = max(0, FREE_LIMIT - total_events)
+    remaining = max(0, effective_limit - total_events)
     return {
-        "allowed": total_events < FREE_LIMIT,
+        "allowed": total_events < effective_limit,
         "total_events": total_events,
         "remaining": remaining,
-        "is_premium": False,
+        "event_limit": effective_limit,
+        "plan_tier": effective_tier,
+        "is_premium": bool(is_premium),
         "subscription_id": sub_id,
-        "api_key_prefix": None,
+        "api_key_prefix": key_prefix if is_premium else None,
     }
 
 
 @app.post("/api/v1/rotate-key")
 async def rotate_api_key(payload: CheckoutRequest):
-    """Issue or rotate a Pro subscriber's API key, storing only its SHA-256 digest."""
+    """Issue or rotate a paid subscriber's API key, storing only its SHA-256 digest."""
     with sqlite3.connect(DB_NAME) as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -243,7 +289,7 @@ async def rotate_api_key(payload: CheckoutRequest):
         if not row or not row[0]:
             raise HTTPException(
                 status_code=403,
-                detail="Active Pro subscription required to generate or rotate an API key."
+                detail="Active Starter or Enterprise subscription required to generate or rotate an API key."
             )
 
         raw_key, key_hash, key_prefix = generate_api_key()
@@ -284,26 +330,32 @@ async def export_user_data(user: dict = Depends(verify_access)):
 
 @app.post("/api/v1/create-checkout-session")
 async def create_checkout(payload: CheckoutRequest):
+    selected_tier = payload.tier.lower() if payload.tier else "starter"
+    if selected_tier not in ("starter", "enterprise"):
+        raise HTTPException(status_code=400, detail="Invalid tier. Choose 'starter' or 'enterprise'.")
+
+    plan = PLAN_CONFIG[selected_tier]
     try:
         checkout_session = stripe.checkout.Session.create(
             line_items=[{
                 "price_data": {
                     "currency": "usd",
-                    "product_data": {"name": "Pro Activity Pass (Monthly)"},
-                    "unit_amount": 999,
+                    "product_data": {"name": plan["name"]},
+                    "unit_amount": plan["price_cents"],
                     "recurring": {"interval": "month"},
                 },
                 "quantity": 1,
             }],
             mode="subscription",
             client_reference_id=payload.visitor_id,
+            metadata={"visitor_id": payload.visitor_id, "tier": selected_tier},
             subscription_data={
-                "metadata": {"visitor_id": payload.visitor_id}
+                "metadata": {"visitor_id": payload.visitor_id, "tier": selected_tier}
             },
-            success_url="http://localhost:3000/?upgraded=true",
+            success_url=f"http://localhost:3000/?upgraded={selected_tier}",
             cancel_url="http://localhost:3000/?canceled=true",
         )
-        return {"checkout_url": checkout_session.url}
+        return {"checkout_url": checkout_session.url, "tier": selected_tier}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -384,6 +436,7 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
     event_type = event["type"]
     data_obj = event["data"]["object"]
 
+    # 1. Subscription started via Checkout
     if event_type == "checkout.session.completed":
         session_id = getattr(data_obj, "id", "unknown")
         visitor_id = getattr(data_obj, "client_reference_id", None)
@@ -391,6 +444,10 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
         subscription_id = getattr(data_obj, "subscription", None)
         amount_total = getattr(data_obj, "amount_total", 0)
         currency = getattr(data_obj, "currency", "usd")
+        metadata = getattr(data_obj, "metadata", None)
+        explicit_tier = getattr(metadata, "tier", None) if metadata else None
+        resolved_tier = resolve_tier_from_amount(amount_total, explicit_tier)
+        resolved_limit = PLAN_CONFIG[resolved_tier]["limit"]
 
         if visitor_id:
             with sqlite3.connect(DB_NAME) as conn:
@@ -407,20 +464,63 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
                 _, key_hash, key_prefix = generate_api_key()
                 cursor.execute("""
                     INSERT INTO visitor_usage (
-                        visitor_id, total_events, is_premium, stripe_customer_id,
-                        stripe_subscription_id, api_key_hash, api_key_prefix
+                        visitor_id, total_events, is_premium, plan_tier, event_limit,
+                        stripe_customer_id, stripe_subscription_id, api_key_hash, api_key_prefix
                     )
-                    VALUES (?, 0, 1, ?, ?, ?, ?)
+                    VALUES (?, 0, 1, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(visitor_id) DO UPDATE SET
                         is_premium = 1,
+                        plan_tier = excluded.plan_tier,
+                        event_limit = excluded.event_limit,
                         stripe_customer_id = excluded.stripe_customer_id,
                         stripe_subscription_id = excluded.stripe_subscription_id,
                         api_key_hash = COALESCE(visitor_usage.api_key_hash, excluded.api_key_hash),
                         api_key_prefix = COALESCE(visitor_usage.api_key_prefix, excluded.api_key_prefix)
-                """, (visitor_id, customer_id, subscription_id, key_hash, key_prefix))
+                """, (visitor_id, resolved_tier, resolved_limit, customer_id, subscription_id, key_hash, key_prefix))
                 conn.commit()
-            print(f"[WEBHOOK] Activated subscription ({subscription_id}) & provisioned API key for: {visitor_id}")
+            print(f"[WEBHOOK] Activated {resolved_tier.upper()} ({subscription_id}) & provisioned API key for: {visitor_id}")
 
+    # 2. Subscription upgraded/downgraded via Customer Portal or API
+    elif event_type == "customer.subscription.updated":
+        subscription_id = getattr(data_obj, "id", None)
+        metadata = getattr(data_obj, "metadata", None)
+        visitor_id = getattr(metadata, "visitor_id", None) if metadata else None
+        explicit_tier = getattr(metadata, "tier", None) if metadata else None
+
+        plan_obj = getattr(data_obj, "plan", None)
+        unit_amount = getattr(plan_obj, "amount", None) if plan_obj else None
+        resolved_tier = resolve_tier_from_amount(unit_amount, explicit_tier)
+        resolved_limit = PLAN_CONFIG[resolved_tier]["limit"]
+
+        with sqlite3.connect(DB_NAME) as conn:
+            cursor = conn.cursor()
+            if not visitor_id and subscription_id:
+                cursor.execute(
+                    "SELECT visitor_id FROM visitor_usage WHERE stripe_subscription_id = ?",
+                    (subscription_id,)
+                )
+                row = cursor.fetchone()
+                if row:
+                    visitor_id = row[0]
+
+            if visitor_id:
+                try:
+                    cursor.execute("""
+                        INSERT INTO payments (stripe_event_id, checkout_session_id, visitor_id, amount_total, currency, event_type)
+                        VALUES (?, ?, ?, ?, 'usd', ?)
+                    """, (event_id, subscription_id or "sub_updated", visitor_id, unit_amount or 0, event_type))
+                except sqlite3.IntegrityError:
+                    return {"status": "already_processed"}
+
+                cursor.execute("""
+                    UPDATE visitor_usage
+                    SET is_premium = 1, plan_tier = ?, event_limit = ?
+                    WHERE visitor_id = ?
+                """, (resolved_tier, resolved_limit, visitor_id))
+                conn.commit()
+                print(f"[WEBHOOK] Updated subscription ({subscription_id}) to {resolved_tier.upper()} for: {visitor_id}")
+
+    # 3. Subscription canceled or expired -> Revert to Free (20 events) & wipe API key
     elif event_type == "customer.subscription.deleted":
         subscription_id = getattr(data_obj, "id", None)
         metadata = getattr(data_obj, "metadata", None)
@@ -450,10 +550,11 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
 
                 cursor.execute("""
                     UPDATE visitor_usage
-                    SET is_premium = 0, api_key_hash = NULL, api_key_prefix = NULL
+                    SET is_premium = 0, plan_tier = 'free', event_limit = 20,
+                        api_key_hash = NULL, api_key_prefix = NULL
                     WHERE visitor_id = ?
                 """, (visitor_id,))
                 conn.commit()
-                print(f"[WEBHOOK] Subscription canceled ({subscription_id}) -> Revoked access & API key for: {visitor_id}")
+                print(f"[WEBHOOK] Subscription canceled ({subscription_id}) -> Reverted to FREE & wiped API key for: {visitor_id}")
 
     return {"status": "success"}
