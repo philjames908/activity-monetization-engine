@@ -583,3 +583,13 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
                 print(f"[WEBHOOK] Subscription canceled ({subscription_id}) -> Reverted to FREE & wiped API key for: {visitor_id}")
 
     return {"status": "success"}
+
+from fastapi.responses import FileResponse
+
+@app.get("/", include_in_schema=False)
+async def serve_frontend():
+    return FileResponse("index.html")
+
+@app.get("/tracker.js", include_in_schema=False)
+async def serve_tracker():
+    return FileResponse("tracker.js", media_type="application/javascript")
