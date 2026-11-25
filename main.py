@@ -593,3 +593,13 @@ async def serve_frontend():
 @app.get("/tracker.js", include_in_schema=False)
 async def serve_tracker():
     return FileResponse("tracker.js", media_type="application/javascript")
+
+from fastapi.responses import FileResponse
+
+@app.get("/", include_in_schema=False)
+async def serve_frontend():
+    return FileResponse("index.html")
+
+@app.get("/tracker.js", include_in_schema=False)
+async def serve_tracker():
+    return FileResponse("tracker.js", media_type="application/javascript")
