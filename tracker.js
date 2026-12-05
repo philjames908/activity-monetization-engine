@@ -1,5 +1,5 @@
 (function () {
-  const ENDPOINT = "http://localhost:8000/api/v1/track";
+  const ENDPOINT = "${window.location.origin}/api/v1/track";
 
   // Persistent anonymous visitor ID
   let visitorId = localStorage.getItem("_monetize_uid");
