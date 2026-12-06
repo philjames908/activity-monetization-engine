@@ -54,4 +54,5 @@
 
   // Expose visitor ID globally for the UI
   window.__visitorId = visitorId;
+    window.ActivityTracker = { getVisitorId: () => visitorId };
 })();
